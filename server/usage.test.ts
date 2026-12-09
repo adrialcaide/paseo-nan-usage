@@ -4,9 +4,11 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   buildCreditBalances,
+  buildCreditLimitWindows,
   buildCreditWindows,
   buildLiveWindows,
   buildMonthlyWindows,
+  creditPricedModels,
   discover,
   fetchUsage,
   monthStartUtc,
@@ -74,6 +76,17 @@ const CREDITS = {
   pack_expires_at: monthOffsetIso(60),
   frozen: false,
 };
+
+/**
+ * The roster the usage API now sends: every credit-priced model, with `limit_credits: null`
+ * when the member has not capped it. Models absent from this list are unmetered by design.
+ */
+const MODEL_LIMITS = [
+  { model: "deepseek-v4-flash", used_credits: 435.6, limit_credits: null, limit_reached: false },
+  { model: "glm5.3", used_credits: 10.2, limit_credits: 250, limit_reached: false },
+  { model: "kimi-k3.1-pro", used_credits: 0, limit_credits: null, limit_reached: false },
+  { model: "qwen3.8-flash", used_credits: 162.8, limit_credits: null, limit_reached: false },
+];
 
 function usageBody(over: Record<string, unknown> = {}) {
   return {
@@ -296,6 +309,55 @@ describe("fetchUsage", () => {
     expect(frozen?.value).toMatch(/Frozen/);
   });
 
+  it("labels unmetered models from the API roster and renders user-set credit limits", async () => {
+    const credits = {
+      ...CREDITS,
+      period_start: `${monthStartUtc()}T00:00:00Z`,
+      model_limits: MODEL_LIMITS,
+    };
+    const totals = {
+      ...TOTALS,
+      by_model: [
+        { model: "glm5.3", total_tokens: 500419, api_requests: 17, credits: 10.2 },
+        // Unmetered by design and new: absent from the roster, so it earns the mark.
+        { model: "qwen4-35b-a3b", total_tokens: 4859970, api_requests: 805, credits: 0 },
+        // Credit-priced with no spend: present in the roster, so no mark and no invented figure.
+        { model: "kimi-k3.1-pro", total_tokens: 120000, api_requests: 4, credits: 0 },
+      ],
+    };
+    const report = await fetchUsage(
+      envInput,
+      nanFetch({ month: { body: usageBody({ credits, totals }) }, quota: { body: {} } }),
+    );
+    expect(report.status).toBe("available");
+    if (report.status !== "available") return;
+
+    expect(report.details?.find((d) => d.label === "qwen4-35b-a3b")?.value).toBe(
+      "∞ unmetered · 4.86M tok · 805 req",
+    );
+    expect(report.details?.find((d) => d.label === "kimi-k3.1-pro")?.value).not.toMatch(/unmetered/);
+    expect(report.details?.find((d) => d.label === "glm5.3")?.value).toBe(
+      "10.2 cr · 500.4k tok · 17 req · limit 250 cr",
+    );
+
+    const limit = report.windows.find((w) => w.id === "glm5.3:credit-limit");
+    expect(limit?.label).toBe("glm5.3 · Credit limit");
+    expect(limit?.usedPct).toBeCloseTo((10.2 / 250) * 100, 5);
+    expect(limit?.resetsAt).toBe(new Date(CREDITS.period_end).toISOString());
+    expect(limit?.tone).toBe("ok");
+    // Only models with a configured cap get a ring; a null cap is just the priced roster.
+    expect(report.windows.filter((w) => w.id.endsWith(":credit-limit")).map((w) => w.id)).toEqual([
+      "glm5.3:credit-limit",
+    ]);
+  });
+
+  it("falls back to the static unmetered list when the API sends no roster", async () => {
+    const report = await fetchUsage(envInput, nanFetch({ month: { body: SAMPLE_REPORT }, quota: { body: {} } }));
+    expect(report.status).toBe("available");
+    if (report.status !== "available") return;
+    expect(report.details?.find((d) => d.label === "gemma4")?.value).toMatch(/^∞ unmetered/);
+  });
+
   it("falls back to the month counters when the period page fails", async () => {
     const calls: string[] = [];
     const report = await fetchUsage(
@@ -409,6 +471,60 @@ describe("buildCreditWindows", () => {
     expect(buildCreditWindows(null)).toEqual([]);
     expect(buildCreditWindows({ ...CREDITS, allowance: 0 })).toEqual([]);
     expect(buildCreditWindows({ ...CREDITS, used: undefined })).toEqual([]);
+  });
+});
+
+describe("buildCreditLimitWindows", () => {
+  it("draws one ring per capped model against the billing period", () => {
+    const windows = buildCreditLimitWindows({ ...CREDITS, model_limits: MODEL_LIMITS });
+    expect(windows.map((w) => w.id)).toEqual(["glm5.3:credit-limit"]);
+    expect(windows[0]?.usedPct).toBeCloseTo((10.2 / 250) * 100, 5);
+    expect(windows[0]?.resetsAt).toBe(new Date(CREDITS.period_end).toISOString());
+  });
+
+  it("reads danger once the member's cap is reached", () => {
+    const [window] = buildCreditLimitWindows({
+      ...CREDITS,
+      model_limits: [{ model: "glm5.3", used_credits: 250, limit_credits: 250, limit_reached: true }],
+    });
+    expect(window?.usedPct).toBe(100);
+    expect(window?.tone).toBe("danger");
+  });
+
+  it("keeps a configured cap visible before any spend", () => {
+    const [window] = buildCreditLimitWindows({
+      ...CREDITS,
+      model_limits: [{ model: "m", used_credits: 0, limit_credits: 50 }],
+    });
+    expect(window?.usedPct).toBe(0);
+  });
+
+  it("ignores unset or zero caps and accounts without limits", () => {
+    expect(
+      buildCreditLimitWindows({
+        ...CREDITS,
+        model_limits: MODEL_LIMITS.filter((entry) => entry.limit_credits === null),
+      }),
+    ).toEqual([]);
+    expect(
+      buildCreditLimitWindows({ ...CREDITS, model_limits: [{ model: "m", used_credits: 0, limit_credits: 0 }] }),
+    ).toEqual([]);
+    expect(buildCreditLimitWindows(CREDITS)).toEqual([]);
+    expect(buildCreditLimitWindows(null)).toEqual([]);
+  });
+});
+
+describe("creditPricedModels", () => {
+  it("returns the roster the API sends", () => {
+    const priced = creditPricedModels({ ...CREDITS, model_limits: MODEL_LIMITS });
+    expect(priced?.has("glm5.3")).toBe(true);
+    expect(priced?.has("qwen4-35b-a3b")).toBe(false);
+  });
+
+  it("is undefined without a roster, so callers fall back to the static list", () => {
+    expect(creditPricedModels(CREDITS)).toBeUndefined();
+    expect(creditPricedModels({ ...CREDITS, model_limits: [] })).toBeUndefined();
+    expect(creditPricedModels(null)).toBeUndefined();
   });
 });
 

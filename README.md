@@ -34,6 +34,10 @@ You need all of these before installing:
   percent of that pool used, resetting on your own billing date (Stripe), which is almost
   never the 1st. A frozen subscription reads danger even at a low percentage. Accounts the
   API does not bill in credits show counters only, never an invented percentage.
+- **Per-model credit limits** — if you cap a model in the dashboard (e.g. GLM5.3 at 250
+  credits per period), it gets its own ring next to the pool, with the same billing-period
+  reset. The caps come from the usage API on every refresh, so raising, lowering or removing
+  one shows up on the next report; a reached cap reads danger.
 - **Image budget ring** — the one counter still metered on the calendar month and outside
   credits: the shared 100 requests/month pool (flux-2-klein + qwen-image-2.1).
 - **Rolling window** — glm5.3's 400M tokens per rolling 4 hours, a speed limit separate from
@@ -41,10 +45,13 @@ You need all of these before installing:
 - **Balances** — credits used and left in the period, credit packs with their expiry, then
   tokens and API requests over the same billing window, plus lifetime tokens.
 - **Details** — the billing period, the in/out split, cached input, and a per-model breakdown
-  with what each model billed, e.g. `52.2 cr · 487.9M tok · 4.6k req`, credit-hungry first.
-  Models the catalog bills with no counter (gemma4, qwen3.6, qwen3-embedding, rerank, kokoro,
-  whisper) show `∞ unmetered` instead of a blank, since for them zero credits is the design, not
-  a rounding artefact. A credit-priced model whose spend rounds below 0.1 shows no figure.
+  with what each model billed, e.g. `52.2 cr · 487.9M tok · 4.6k req · limit 250 cr`,
+  credit-hungry first. Which `0` is which is taken from the API, not a hardcoded list: the
+  credits block now carries the credit-priced roster (`model_limits`), so any model outside it
+  that reported no credits (gemma4, qwen3.6, qwen4-35b-a3b, qwen3-embedding, rerank, kokoro,
+  whisper) shows `∞ unmetered` instead of a blank, and a new one appears on its own. A
+  credit-priced model whose spend rounds below 0.1 shows no figure. Only when a payload omits
+  the roster (an older API or a mirror host) does the plugin fall back to its static list.
 
 Per-model token allowances are gone for credit-billed plans: every chat model now spends the
 shared pool at its own price per token, so the plugin shows per-model *credits* instead of
@@ -97,7 +104,7 @@ All requests go to two fixed HTTPS origins with `Authorization: Bearer <key>`:
 
 | Endpoint | Purpose | Notes |
 | --- | --- | --- |
-| `GET https://api.nan.builders/v1/usage` | published usage API: counters, per-model breakdown and the credits block | one request month-to-date, plus one more over the billing period when the credits window started before this month, so the counters and the credit pool cover the same window |
+| `GET https://api.nan.builders/v1/usage` | published usage API: counters, per-model breakdown and the credits block (pool, credit-priced roster, per-model caps) | one request month-to-date, plus one more over the billing period when the credits window started before this month, so the counters and the credit pool cover the same window |
 | `GET https://cloud-api.nan.builders/api/usage/quota` | glm5.3's rolling 4h window | undocumented dashboard service: if it does not answer, the card simply loses that one ring |
 
 - No telemetry, no third-party hosts, redirects are never followed.

@@ -40,6 +40,20 @@ const ModelTotalsSchema = z.object({
 });
 
 /**
+ * A per-model credit cap the member can set in the dashboard (e.g. stop glm5.3 at 250
+ * credits per period). `limit_credits` is `null` when the model has no cap configured, but
+ * the entry itself is still present for every credit-priced model: that roster is what tells
+ * the catalog-priced models apart from the unmetered ones (see `creditPricedModels`).
+ */
+const ModelLimitSchema = z.object({
+  model: z.string(),
+  used_credits: ApiNumberSchema.optional(),
+  limit_credits: ApiNumberSchema.nullable().optional(),
+  limit_reached: z.boolean().optional(),
+});
+export type ModelLimit = z.infer<typeof ModelLimitSchema>;
+
+/**
  * Documented `UsageCredits`: the single pool every credit-billed model draws from, metered
  * against the member's Stripe billing period (almost never the calendar month). `null` when
  * the account is not billed in credits.
@@ -53,6 +67,8 @@ const CreditsSchema = z.object({
   pack_credits: ApiNumberSchema.optional(),
   pack_expires_at: z.string().nullable().optional(),
   frozen: z.boolean().optional(),
+  /** Every credit-priced model with its period spend and optional user-set cap. */
+  model_limits: z.array(ModelLimitSchema).optional(),
 });
 export type UsageCredits = z.infer<typeof CreditsSchema>;
 
@@ -134,18 +150,25 @@ const MONTHLY_QUOTAS: MonthlyQuota[] = [
   { id: "image-pool", label: "Images", unit: "requests", limit: 100, models: ["flux-2-klein", "qwen-image-2.1"] },
 ];
 
+/** Models that already have a catalog ring of their own: never label them "unmetered". */
+const CATALOG_METERED_MODELS = new Set(MONTHLY_QUOTAS.flatMap((quota) => quota.models));
+
 /** Plans that include credits every billing period, keyed by their documented allowance. */
 const PLAN_BY_ALLOWANCE: Record<number, string> = { 7000: "Inference", 20000: "Premium" };
 
 /**
- * Catalog models billed with "no counter" at https://nan.builders/docs/choose-a-model: they draw
- * no credits at all, so a `0` in their `credits` field is a feature, not a rounding artefact.
- * The docs are explicit that this is not an infinite allowance either, only the rpm limits keep
- * applying, hence the "unmetered" wording next to the mark.
+ * Fallback roster for models billed with "no counter" at https://nan.builders/docs/choose-a-model:
+ * they draw no credits at all, so a `0` in their `credits` field is a feature, not a rounding
+ * artefact. The docs are explicit that this is not an infinite allowance either, only the rpm
+ * limits keep applying, hence the "unmetered" wording next to the mark.
+ *
+ * This list is only used when the API does not send `credits.model_limits` (older payloads or a
+ * mirror host). When that roster is present it is the source of truth, so new unmetered models
+ * are labelled without touching this file.
  *
  * Image models are deliberately absent: they have their own request budget, rendered as a ring.
  */
-const UNMETERED_MODELS = new Set([
+const UNMETERED_MODELS_FALLBACK = new Set([
   "gemma4",
   "qwen3.6",
   "qwen3-embedding",
@@ -153,6 +176,18 @@ const UNMETERED_MODELS = new Set([
   "kokoro",
   "whisper",
 ]);
+
+/**
+ * The credit-priced roster as the API itself reports it: every entry in `credits.model_limits`
+ * is billed per token against the shared pool (a `null` cap still means "credit-priced, no
+ * user-set limit"). Undefined when the payload predates the field, so callers fall back to the
+ * static catalog list instead of guessing from a `0` that can also be a round-to-zero figure.
+ */
+export function creditPricedModels(credits: UsageCredits | null | undefined): Set<string> | undefined {
+  const limits = credits?.model_limits;
+  if (!limits || limits.length === 0) return undefined;
+  return new Set(limits.map((entry) => entry.model));
+}
 
 /** Env variable names that may hold an inference API key (`sk-...`). */
 const ENV_KEY_LOCATORS = ["NAN_API_KEY"];
@@ -616,6 +651,38 @@ export function buildCreditWindows(credits: UsageCredits | null | undefined): Us
   ];
 }
 
+/**
+ * One allowance ring per user-set per-model credit cap (e.g. glm5.3 capped at 250 credits per
+ * period). These caps are updated by the member in the dashboard and arrive on every fetch, so a
+ * changed or removed limit is reflected on the next refresh. A reached cap reads danger even if
+ * the percentage is low, matching the pool ring's frozen handling.
+ *
+ * Unlike the catalog rings, a cap with no spend still renders: the member opted into it, so the
+ * 0% ring is their configuration showing through, not catalog noise.
+ */
+export function buildCreditLimitWindows(credits: UsageCredits | null | undefined): UsageWindow[] {
+  const windows: UsageWindow[] = [];
+  const resetsAt = isoOrNull(credits?.period_end);
+  for (const entry of credits?.model_limits ?? []) {
+    const limit = positiveNumber(entry.limit_credits ?? undefined);
+    if (limit === undefined) continue;
+    const used = typeof entry.used_credits === "number" && Number.isFinite(entry.used_credits) ? entry.used_credits : 0;
+    const pct = usedPctOf(used, limit);
+    windows.push(
+      windowFromUsedPct({
+        id: `${slugify(entry.model)}:credit-limit`,
+        label: `${entry.model} · Credit limit`,
+        shortLabel: "lim",
+        utilizationPct: pct,
+        resetsAt,
+        summary: true,
+        tone: entry.limit_reached === true ? "danger" : toneFromUsedPct(pct),
+      }),
+    );
+  }
+  return windows;
+}
+
 /** Allowance and pack balances; packs are a remainder with no known total, so no percentage. */
 export function buildCreditBalances(credits: UsageCredits | null | undefined): UsageBalance[] {
   if (!credits) return [];
@@ -729,6 +796,16 @@ export function toUsageReport(parts: ReportParts): UsageReport {
   const { counters, month, quota } = parts;
   const catalogRings = parts.catalogRings ?? true;
   const credits = creditsOf(parts);
+  // Which `0` means "billed, but rounds to zero" versus "unmetered by design": when the API
+  // sends its credit-priced roster, only models outside it are unmetered. Older payloads and
+  // mirrors that skip the roster fall back to the static catalog list.
+  const pricedModels = creditPricedModels(credits);
+  const isUnmetered = (model: string): boolean => {
+    if (CATALOG_METERED_MODELS.has(model)) return false;
+    return pricedModels ? !pricedModels.has(model) : UNMETERED_MODELS_FALLBACK.has(model);
+  };
+  const limitsByModel = new Map<string, ModelLimit>();
+  for (const entry of credits?.model_limits ?? []) limitsByModel.set(entry.model, entry);
   // The credit pool is metered on the billing period, so the counters shown beside it are
   // labelled the same way; a month window keeps the old wording.
   const periodWindow = counters !== month;
@@ -803,25 +880,34 @@ export function toUsageReport(parts: ReportParts): UsageReport {
     if (seen.has(id)) id = `${id}_${seen.size}`;
     seen.add(id);
     const billed = positiveNumber(model.credits);
+    const limit = positiveNumber(limitsByModel.get(model.model)?.limit_credits ?? undefined);
+    const limitReached = limitsByModel.get(model.model)?.limit_reached === true;
     const pieces = [
       // Credit-billed models only show a figure once it reaches the API's one decimal; the
       // no-counter ones show the mark instead, so a missing figure never reads as missing data.
-      billed !== undefined ? `${formatCredits(billed)} cr` : UNMETERED_MODELS.has(model.model) ? "∞ unmetered" : null,
+      billed !== undefined ? `${formatCredits(billed)} cr` : isUnmetered(model.model) ? "∞ unmetered" : null,
       `${compactTokens(model.total_tokens)} tok`,
       `${compactTokens(model.api_requests)} req`,
+      limit !== undefined
+        ? limitReached
+          ? `limit reached (${formatCredits(limit)} cr)`
+          : `limit ${formatCredits(limit)} cr`
+        : null,
     ].filter((piece): piece is string => piece !== null);
     details.push({ id, label: model.model, value: pieces.join(" · ") });
   }
 
   const rolling = quota ? buildLiveWindows(quota, positiveNumber(credits?.allowance) !== undefined) : [];
   const images = catalogRings ? buildMonthlyWindows(month.totals.by_model) : [];
+  const creditLimits = buildCreditLimitWindows(credits);
 
   return {
     status: "available",
     planLabel: planLabelFor(credits),
-    // The credit pool is the account's single allowance; the image budget is the one
-    // catalog counter left; rolling windows come from the live service when it answers.
-    windows: [...buildCreditWindows(credits), ...images, ...rolling],
+    // The credit pool is the account's single allowance; per-model caps the member set come
+    // next; the image budget is the one catalog counter left; rolling windows come from the
+    // live service when it answers.
+    windows: [...buildCreditWindows(credits), ...creditLimits, ...images, ...rolling],
     balances,
     details,
   };
